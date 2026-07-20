@@ -1,6 +1,10 @@
 export const runtime = "edge";
 export const maxDuration = 60;
+
 const MAX_CHARS = 30000;
+const MODEL = "gemini-flash-latest";
+const MAX_RETRIES = 2; // total attempts = 1 + MAX_RETRIES
+const RETRYABLE_STATUS = new Set([429, 503]);
 
 function buildPrompt(text, style) {
   const instruction =
@@ -9,6 +13,50 @@ function buildPrompt(text, style) {
       : 'Summarize the following document as a concise list of 6-10 key points. Format each point as its own line starting with "- ". Do not add a title, preamble, or closing remarks, just the bullet points.';
 
   return `${instruction}\n\nDocument:\n"""\n${text}\n"""`;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Calls Gemini with automatic retry + exponential backoff for transient
+// "high demand" (503) or rate-limit (429) responses. Returns the first
+// response that is either ok, or a non-retryable failure.
+async function callGeminiWithRetry(prompt, apiKey) {
+  let lastRes;
+  let lastErr;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse&key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.4, maxOutputTokens: 1024 },
+          }),
+        }
+      );
+
+      if (res.ok) return res;
+
+      lastRes = res;
+      if (!RETRYABLE_STATUS.has(res.status) || attempt === MAX_RETRIES) {
+        return res;
+      }
+    } catch (err) {
+      lastErr = err;
+      if (attempt === MAX_RETRIES) throw err;
+    }
+
+    // Exponential backoff: ~600ms, then ~1200ms before the next attempt.
+    await sleep(600 * 2 ** attempt);
+  }
+
+  if (lastRes) return lastRes;
+  throw lastErr;
 }
 
 export async function POST(req) {
@@ -38,24 +86,18 @@ export async function POST(req) {
 
   let geminiRes;
   try {
-    geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:streamGenerateContent?alt=sse&key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 1024 },
-        }),
-      }
-    );
+    geminiRes = await callGeminiWithRetry(prompt, apiKey);
   } catch (err) {
     return jsonError("Could not reach the Gemini API. Please try again.", 502);
   }
 
   if (!geminiRes.ok || !geminiRes.body) {
     const errText = await safeText(geminiRes);
-    return jsonError(`Gemini API error (${geminiRes.status}): ${errText}`, 502);
+    const friendly =
+      geminiRes.status === 503
+        ? "Gemini is experiencing high demand right now, even after retrying. Please wait a bit and try again."
+        : `Gemini API error (${geminiRes.status}): ${errText}`;
+    return jsonError(friendly, 502);
   }
 
   const encoder = new TextEncoder();
