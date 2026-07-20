@@ -1,5 +1,5 @@
 export const runtime = "edge";
-
+export const maxDuration = 60;
 const MAX_CHARS = 30000;
 
 function buildPrompt(text, style) {
